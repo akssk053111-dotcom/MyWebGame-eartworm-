@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snake</title>
+<style>
+  :root {
+    --bg: #14202b;
+    --panel: #1d2c3a;
+    --text: #e9f1f7;
+    --muted: #8fa4b5;
+    --accent: #1f6bff;
+    --danger: #ff4d4d;
+    --good: #7cd35a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 16px; gap: 12px;
+  }
+  h1 { margin: 0; font-size: 22px; letter-spacing: 2px; }
+  .hud {
+    width: min(92vmin, 720px);
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+  }
+  .stat { background: var(--panel); border-radius: 10px; padding: 8px 10px; }
+  .stat .label { font-size: 12px; color: var(--muted); }
+  .stat .value { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .wrap { position: relative; width: min(92vmin, 720px); aspect-ratio: 1; }
+  canvas {
+    width: 100%; height: 100%; display: block;
+    border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.45);
+    image-rendering: auto;
+  }
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; text-align: center;
+    background: rgba(10, 18, 26, .72); border-radius: 10px; padding: 16px;
+  }
+  .overlay.hidden { display: none; }
+  .overlay h2 { margin: 0; font-size: 34px; }
+  .overlay p { margin: 0; color: var(--muted); line-height: 1.6; }
+  .overlay .big { color: var(--text); font-size: 18px; }
+  kbd {
+    background: #2b3d4e; border: 1px solid #3c5164; border-bottom-width: 3px;
+    border-radius: 5px; padding: 1px 6px; font-family: inherit; color: var(--text);
+  }
+  .progress { width: min(92vmin, 720px); margin-top: 6px; }
+  .progress .bar { height: 8px; background: var(--panel); border-radius: 4px; overflow: hidden; }
+  .progress .bar > div { height: 100%; width: 0; background: var(--good); transition: width .15s; }
+  .progress .label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+</style>
+</head>
+<body>
+  <h1>SNAKE</h1>
+  <div class="hud">
+    <div class="stat"><div class="label">점수</div><div class="value" id="score">0</div></div>
+    <div class="stat"><div class="label">최고 점수</div><div class="value" id="best">0</div></div>
+    <div class="stat"><div class="label">길이</div><div class="value" id="length">3</div></div>
+    <div class="stat"><div class="label">지뢰</div><div class="value" id="mines">0</div></div>
+  </div>
+  <div class="wrap">
+    <canvas id="board" width="960" height="960"></canvas>
+    <div class="overlay" id="overlay">
+      <h2 id="ovTitle">SNAKE</h2>
+      <p class="big" id="ovMsg">방향키 또는 Space를 누르면 시작합니다</p>
+      <p id="ovHelp">
+        지렁이는 계속 앞으로 움직입니다<br>
+        <kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> 방향 전환 · <kbd>Space</kbd> 누르는 동안 가속<br>
+        벽·몸통·지뢰에 부딪히면 죽습니다<br>
+        지뢰를 포함해 맵 전체(20×20)를 채우면 우승!
+      </p>
+    </div>
+  </div>
+  <div class="progress">
+    <div class="label" id="fillLabel">맵 채움 0%</div>
+    <div class="bar"><div id="fillBar"></div></div>
+  </div>
+
+<script src="assets.js"></script>
+<script>
+(() => {
+  // ===== 게임 설정 =====
+  const N = 20;                 // 맵 크기 20x20
+  const CELL = 960 / N;         // 캔버스 내부 칸 크기(px)
+  const STEP_MS = 130;          // 기본 이동 간격
+  const BOOST_MS = 60;          // 스페이스바 가속 시 이동 간격
+  const APPLE_POINTS = 10;      // 사과 1개 점수
+  const MINE_START_SCORE = 50;  // 이 점수 이상이면 사과를 먹을 때마다 지뢰 1개 생성
+  const MINE_SAFE_RADIUS = 3;   // 머리 주변 이 거리 안에는 지뢰가 생기지 않음
+  const TOTAL = N * N;
+
+  const DIRS = {
+    ArrowUp: { x: 0, y: -1 }, ArrowDown: { x: 0, y: 1 },
+    ArrowLeft: { x: -1, y: 0 }, ArrowRight: { x: 1, y: 0 },
+  };
+  const MAX_QUEUED_TURNS = 2;   // 빠르게 연속으로 누른 방향 전환을 기억하는 개수
+
+  const canvas = document.getElementById('board');
+  const ctx = canvas.getContext('2d');
+  const $ = id => document.getElementById(id);
+
+  // ===== 이미지 로드 (흰 배경은 투명 처리) =====
+  function loadImage(src) {
+    return new Promise((res, rej) => {
+      const img = new Image();
+      img.onload = () => res(img);
+      img.onerror = rej;
+      img.src = src;
+    });
+  }
+  // 가장자리에서 이어지는 흰색 영역만 투명하게 (사과 하이라이트 등 내부 흰색은 유지)
+  function removeWhiteBg(img, size = 256) {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0, size, size);
+    const data = g.getImageData(0, 0, size, size);
+    const px = data.data;
+    const isWhite = i => px[i] > 225 && px[i + 1] > 225 && px[i + 2] > 225;
+    const seen = new Uint8Array(size * size);
+    const stack = [];
+    for (let i = 0; i < size; i++) stack.push(i, (size - 1) * size + i, i * size, i * size + size - 1);
+    while (stack.length) {
+      const p = stack.pop();
+      if (seen[p]) continue;
+      seen[p] = 1;
+      if (!isWhite(p * 4)) continue;
+      px[p * 4 + 3] = 0;
+      const x = p % size, y = (p / size) | 0;
+      if (x > 0) stack.push(p - 1);
+      if (x < size - 1) stack.push(p + 1);
+      if (y > 0) stack.push(p - size);
+      if (y < size - 1) stack.push(p + size);
+    }
+    g.putImageData(data, 0, 0);
+    return c;
+  }
+
+  const A = window.SNAKE_ASSETS;
+  const sprites = {};
+  Promise.all(['head', 'body', 'tail', 'apple', 'mine', 'ground'].map(k =>
+    loadImage(A[k]).then(img => { sprites[k] = img; })
+  )).then(() => {
+    sprites.apple = removeWhiteBg(sprites.apple);
+    sprites.mine = removeWhiteBg(sprites.mine);
+    sprites.tail = removeWhiteBg(sprites.tail);
+    reset();
+    requestAnimationFrame(loop);
+  });
+
+  // ===== 상태 =====
+  let snake, dir, apple, mines, score, state, stepTimer, deathCell;
+  let best = 0;
+  try { best = Number(localStorage.getItem('snake-best')) || 0; } catch (e) {}
+  let turnQueue = [];  // 아직 적용 안 된 회전 (다음 이동 때마다 하나씩 적용)
+  let boost = false;
+
+  const key = (x, y) => y * N + x;
+
+  function reset() {
+    const cy = N >> 1;
+    snake = [{ x: 6, y: cy }, { x: 5, y: cy }, { x: 4, y: cy }];
+    dir = { x: 1, y: 0 };
+    mines = new Set();
+    score = 0;
+    state = 'ready';
+    stepTimer = 0;
+    turnQueue = [];
+    deathCell = null;
+    spawnApple();
+    showOverlay('SNAKE', '방향키 또는 Space를 누르면 시작합니다', true);
+    updateHud();
+  }
+
+  function occupied() {
+    const s = new Set(mines);
+    for (const p of snake) s.add(key(p.x, p.y));
+    return s;
+  }
+
+  function freeCells(extraBlocked) {
+    const occ = occupied();
+    if (extraBlocked) occ.add(extraBlocked);
+    const out = [];
+    for (let i = 0; i < TOTAL; i++) if (!occ.has(i)) out.push(i);
+    return out;
+  }
+
+  function spawnApple() {
+    const free = freeCells();
+    if (!free.length) { apple = null; return; }
+    const k = free[(Math.random() * free.length) | 0];
+    apple = { x: k % N, y: (k / N) | 0 };
+  }
+
+  function spawnMine() {
+    const head = snake[0];
+    const appleKey = apple ? key(apple.x, apple.y) : -1;
+    const free = freeCells(appleKey).filter(k => {
+      const x = k % N, y = (k / N) | 0;
+      return Math.abs(x - head.x) + Math.abs(y - head.y) > MINE_SAFE_RADIUS;
+    });
+    if (free.length <= 1) return; // 사과 자리는 남겨둠
+    mines.add(free[(Math.random() * free.length) | 0]);
+  }
+
+  // ===== 진행 =====
+  function step() {
+    const d = turnQueue.length ? turnQueue.shift() : dir;
+    const head = snake[0];
+    const nx = head.x + d.x, ny = head.y + d.y;
+    if (nx < 0 || ny < 0 || nx >= N || ny >= N) return die('벽에 부딪혔습니다', null);
+    const nk = key(nx, ny);
+    if (mines.has(nk)) return die('지뢰를 밟았습니다', { x: nx, y: ny });
+    const eating = apple && apple.x === nx && apple.y === ny;
+    // 꼬리는 이번 턴에 빠지므로 (먹지 않을 때) 꼬리 칸으로는 이동 가능
+    const bodyToCheck = eating ? snake : snake.slice(0, -1);
+    if (bodyToCheck.some(p => p.x === nx && p.y === ny)) return die('몸통에 부딪혔습니다', { x: nx, y: ny });
+
+    dir = d;
+    snake.unshift({ x: nx, y: ny });
+    if (eating) {
+      score += APPLE_POINTS;
+      if (score >= MINE_START_SCORE) spawnMine();
+      spawnApple();
+    } else {
+      snake.pop();
+    }
+    updateHud();
+    if (snake.length + mines.size >= TOTAL) win();
+  }
+
+  function die(reason, cell) {
+    state = 'dead';
+    deathCell = cell;
+    saveBest();
+    showOverlay('GAME OVER', `${reason} · 점수 ${score}`, false);
+  }
+
+  function win() {
+    state = 'won';
+    saveBest();
+    showOverlay('우승! 🎉', `맵을 전부 채웠습니다 · 점수 ${score}`, false);
+  }
+
+  function saveBest() {
+    if (score > best) {
+      best = score;
+      try { localStorage.setItem('snake-best', String(best)); } catch (e) {}
+    }
+    updateHud();
+  }
+
+  let prevT = performance.now();
+  function loop(t) {
+    const dt = Math.min(t - prevT, 250); // 탭 전환 후 한꺼번에 여러 칸 가지 않도록
+    prevT = t;
+    if (state === 'playing') {
+      stepTimer += dt;
+      const interval = boost ? BOOST_MS : STEP_MS;
+      while (stepTimer >= interval && state === 'playing') {
+        stepTimer -= interval;
+        step();
+      }
+    }
+    draw(t);
+    requestAnimationFrame(loop);
+  }
+
+  // ===== 그리기 =====
+  function drawSprite(img, x, y, angle, scale = 1) {
+    const s = CELL * scale;
+    ctx.save();
+    ctx.translate(x * CELL + CELL / 2, y * CELL + CELL / 2);
+    if (angle) ctx.rotate(angle);
+    ctx.drawImage(img, -s / 2, -s / 2, s, s);
+    ctx.restore();
+  }
+
+  function draw(t) {
+    // 바닥: 체크무늬 이미지(한 칸 32px)에서 30x30칸만 잘라서 사용
+    const g = sprites.ground;
+    const unit = g.width / 32;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(g, 0, 0, unit * N, unit * N, 0, 0, canvas.width, canvas.height);
+
+    for (const k of mines) drawSprite(sprites.mine, k % N, (k / N) | 0, 0, 1.15);
+
+    if (apple) {
+      const pulse = 1.05 + Math.sin(t / 180) * 0.06;
+      drawSprite(sprites.apple, apple.x, apple.y, 0, pulse);
+    }
+
+    // 몸통 (꼬리 → 머리 순서로 그려서 머리가 위에)
+    for (let i = snake.length - 1; i >= 1; i--) {
+      const p = snake[i];
+      if (i === snake.length - 1) {
+        const prev = snake[i - 1];
+        drawSprite(sprites.tail, p.x, p.y, Math.atan2(p.y - prev.y, p.x - prev.x));
+      } else {
+        drawSprite(sprites.body, p.x, p.y, 0, 1.02);
+      }
+    }
+    const h = snake[0];
+    // 머리 이미지는 왼쪽을 보고 있으므로 이동 방향에 맞춰 회전 (예약된 회전이 있으면 그쪽을 바라봄)
+    const face = turnQueue[0] || dir;
+    drawSprite(sprites.head, h.x, h.y, Math.atan2(face.y, face.x) - Math.PI, 1.08);
+
+    if (deathCell && state === 'dead') {
+      ctx.strokeStyle = '#ff3b3b';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(deathCell.x * CELL + 2, deathCell.y * CELL + 2, CELL - 4, CELL - 4);
+    }
+  }
+
+  // ===== UI =====
+  function showOverlay(title, msg, help) {
+    $('ovTitle').textContent = title;
+    $('ovMsg').textContent = msg;
+    $('ovHelp').style.display = help ? '' : 'none';
+    if (!help) $('ovMsg').textContent += '  —  R 또는 Enter로 다시 시작';
+    $('overlay').classList.remove('hidden');
+  }
+
+  function updateHud() {
+    $('score').textContent = score;
+    $('best').textContent = best;
+    $('length').textContent = snake.length;
+    $('mines').textContent = mines.size;
+    const filled = snake.length + mines.size;
+    const pct = (filled / TOTAL) * 100;
+    $('fillBar').style.width = pct + '%';
+    $('fillLabel').textContent = `맵 채움 ${filled} / ${TOTAL} (${pct.toFixed(1)}%)` +
+      (score < MINE_START_SCORE ? ` · ${MINE_START_SCORE}점부터 지뢰 생성` : '');
+  }
+
+  // ===== 입력 =====
+  window.addEventListener('keydown', e => {
+    const isTurn = !!DIRS[e.key];
+    if (isTurn || e.key === ' ') e.preventDefault();
+    if ((state === 'dead' || state === 'won') && (e.key === 'r' || e.key === 'R' || e.key === 'Enter')) {
+      reset();
+      return;
+    }
+    if (state === 'ready' && (isTurn || e.key === ' ' || e.key === 'Enter')) {
+      state = 'playing';
+      stepTimer = 0;
+      $('overlay').classList.add('hidden');
+      if (!isTurn) { if (e.key === ' ') boost = true; return; }
+    }
+    if (e.key === ' ') { boost = true; return; }
+    if (!isTurn || e.repeat || state !== 'playing') return;
+    if (turnQueue.length >= MAX_QUEUED_TURNS) return;
+    const base = turnQueue.length ? turnQueue[turnQueue.length - 1] : dir;
+    const d = DIRS[e.key];
+    // 같은 방향이거나 정반대(목 방향)면 무시
+    if ((d.x === base.x && d.y === base.y) || (d.x === -base.x && d.y === -base.y)) return;
+    turnQueue.push(d);
+  });
+  window.addEventListener('keyup', e => {
+    if (e.key === ' ') boost = false;
+  });
+  window.addEventListener('blur', () => { boost = false; });
+
+  // 테스트용: 주소 뒤에 ?debug 를 붙이면 콘솔에서 상태 확인/조작 가능
+  if (location.search.includes('debug')) {
+    window.__snake = {
+      get: () => ({ snake, dir, apple, mines: [...mines], score, state }),
+      setApple: (x, y) => { apple = { x, y }; },
+      setScore: s => { score = s; updateHud(); },
+    };
+  }
+})();
+</script>
+</body>
+</html>
